@@ -13,7 +13,7 @@
     {
       "binding": "DB",
       "database_name": "ct-laundry-db",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "database_id": "0a3e127f-e11f-448f-8c71-146a8282f792",
       "migrations_dir": "migrations"
     }
   ]
