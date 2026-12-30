@@ -2,65 +2,382 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Connection Test
-    match /_connection_test/{docId} {
-      allow read, write: if true;
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
     }
 
-    // System Users
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedOwner() {
+      return isVerified() && request.auth.token.email == 'rhoffice80@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return isVerified() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isOwner() {
+      return isBootstrappedOwner() || (hasUserDoc() && currentUserDoc().role == 'owner' && currentUserDoc().isBlocked == false);
+    }
+
+    function isAdmin() {
+      return isOwner() || (hasUserDoc() && currentUserDoc().role == 'admin' && currentUserDoc().isBlocked == false);
+    }
+
+    function isStaff() {
+      return isAdmin() || (hasUserDoc() && currentUserDoc().role == 'cashier' && currentUserDoc().isBlocked == false);
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isReqString(data, field, maxLen) {
+      return (field in data) && data[field] is string && data[field].size() > 0 && data[field].size() <= maxLen;
+    }
+
+    function isOptNumber(data, field) {
+      return !(field in data) || (data[field] is number && data[field] >= 0);
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data) || (data[field] is bool);
+    }
+
+    function isOptList(data, field, maxSize) {
+      return !(field in data) || (data[field] is list && data[field].size() <= maxSize);
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['id', 'username', 'name', 'role', 'isBlocked', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'username', 'password', 'name', 'email', 'phone', 'role', 'currency',
+          'companyId', 'companyName', 'companyNameAr', 'companyLogo', 'themeColor',
+          'themePreset', 'tagline', 'taglineAr', 'crNumber', 'vatNumber', 'address',
+          'receiptHeaderNote', 'receiptFooterNote', 'website', 'instagram', 'createdBy',
+          'branchIds', 'maxBranchesLimit', 'isBlocked', 'adminPermissions',
+          'cashierPermissions', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isReqString(data, 'username', 100)
+        && isOptString(data, 'password', 200)
+        && isReqString(data, 'name', 150)
+        && isOptString(data, 'email', 150)
+        && isOptString(data, 'phone', 50)
+        && (data.role in ['owner', 'admin', 'cashier'])
+        && isOptString(data, 'currency', 16)
+        && isOptString(data, 'companyId', 128)
+        && isOptString(data, 'companyName', 200)
+        && isOptString(data, 'companyNameAr', 200)
+        && isOptString(data, 'companyLogo', 500000)
+        && isOptString(data, 'themeColor', 32)
+        && isOptString(data, 'themePreset', 64)
+        && isOptString(data, 'tagline', 300)
+        && isOptString(data, 'taglineAr', 300)
+        && isOptString(data, 'crNumber', 100)
+        && isOptString(data, 'vatNumber', 100)
+        && isOptString(data, 'address', 300)
+        && isOptString(data, 'receiptHeaderNote', 500)
+        && isOptString(data, 'receiptFooterNote', 500)
+        && isOptString(data, 'website', 200)
+        && isOptString(data, 'instagram', 100)
+        && isOptString(data, 'createdBy', 128)
+        && isOptList(data, 'branchIds', 100)
+        && isOptNumber(data, 'maxBranchesLimit')
+        && (data.isBlocked is bool)
+        && (!( 'adminPermissions' in data ) || data.adminPermissions is map)
+        && (!( 'cashierPermissions' in data ) || data.cashierPermissions is map)
+        && isReqString(data, 'createdAt', 50);
+    }
+
+    function isValidCompany(data) {
+      return data.keys().hasAll(['id', 'nameEn', 'nameAr', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'nameEn', 'nameAr', 'crNumber', 'vatNumber', 'phone', 'email', 'address',
+          'assignedAdminId', 'logoUrl', 'primaryColor', 'secondaryColor', 'themePreset',
+          'taglineEn', 'taglineAr', 'receiptHeader', 'receiptFooter', 'website',
+          'instagram', 'currency', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isReqString(data, 'nameEn', 150)
+        && isReqString(data, 'nameAr', 150)
+        && isOptString(data, 'crNumber', 100)
+        && isOptString(data, 'vatNumber', 100)
+        && isOptString(data, 'phone', 50)
+        && isOptString(data, 'email', 150)
+        && isOptString(data, 'address', 300)
+        && isOptString(data, 'assignedAdminId', 128)
+        && isOptString(data, 'logoUrl', 500000)
+        && isOptString(data, 'primaryColor', 32)
+        && isOptString(data, 'secondaryColor', 32)
+        && isOptString(data, 'themePreset', 64)
+        && isOptString(data, 'taglineEn', 300)
+        && isOptString(data, 'taglineAr', 300)
+        && isOptString(data, 'receiptHeader', 500)
+        && isOptString(data, 'receiptFooter', 500)
+        && isOptString(data, 'website', 200)
+        && isOptString(data, 'instagram', 100)
+        && isOptString(data, 'currency', 16)
+        && isReqString(data, 'createdAt', 50);
+    }
+
+    function isValidBranch(data) {
+      return data.keys().hasAll(['id', 'nameEn', 'nameAr', 'isActive'])
+        && data.keys().hasOnly([
+          'id', 'companyId', 'createdBy', 'nameEn', 'nameAr',
+          'addressEn', 'addressAr', 'phone', 'taxNumber', 'isActive'
+        ])
+        && isValidId(data.id)
+        && isOptString(data, 'companyId', 128)
+        && isOptString(data, 'createdBy', 128)
+        && isReqString(data, 'nameEn', 150)
+        && isReqString(data, 'nameAr', 150)
+        && isOptString(data, 'addressEn', 300)
+        && isOptString(data, 'addressAr', 300)
+        && isOptString(data, 'phone', 50)
+        && isOptString(data, 'taxNumber', 100)
+        && (data.isActive is bool);
+    }
+
+    function isValidServiceItem(data) {
+      return data.keys().hasAll(['id', 'nameEn', 'nameAr', 'categoryEn', 'categoryAr', 'prices', 'isActive'])
+        && data.keys().hasOnly([
+          'id', 'nameEn', 'nameAr', 'categoryEn', 'categoryAr',
+          'pricingType', 'prices', 'isActive', 'branchIds', 'companyId'
+        ])
+        && isValidId(data.id)
+        && isReqString(data, 'nameEn', 150)
+        && isReqString(data, 'nameAr', 150)
+        && isReqString(data, 'categoryEn', 100)
+        && isReqString(data, 'categoryAr', 100)
+        && (!( 'pricingType' in data ) || data.pricingType in ['per_piece', 'per_size'])
+        && (data.prices is map)
+        && (data.isActive is bool)
+        && isOptList(data, 'branchIds', 100)
+        && isOptString(data, 'companyId', 128);
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'id', 'receiptNumber', 'clientName', 'clientPhone', 'branchId',
+          'cashierId', 'cashierName', 'items', 'subtotal', 'taxAmount',
+          'discountAmount', 'totalAmount', 'status', 'paymentStatus',
+          'isExpress', 'createdAt', 'readyByTime', 'whatsappNotificationSent'
+        ])
+        && data.keys().hasOnly([
+          'id', 'receiptNumber', 'clientName', 'clientPhone', 'branchId',
+          'cashierId', 'cashierName', 'items', 'subtotal', 'taxAmount',
+          'discountAmount', 'appliedPromoCode', 'appliedClientDiscountPercent',
+          'totalAmount', 'status', 'paymentStatus', 'paymentMethod', 'notes',
+          'isExpress', 'createdAt', 'readyByTime', 'deliveredAt',
+          'whatsappNotificationSent'
+        ])
+        && isValidId(data.id)
+        && isReqString(data, 'receiptNumber', 50)
+        && isReqString(data, 'clientName', 150)
+        && isReqString(data, 'clientPhone', 50)
+        && isReqString(data, 'branchId', 128)
+        && isReqString(data, 'cashierId', 128)
+        && isReqString(data, 'cashierName', 150)
+        && (data.items is list && data.items.size() <= 200)
+        && (data.subtotal is number && data.subtotal >= 0)
+        && (data.taxAmount is number && data.taxAmount >= 0)
+        && (data.discountAmount is number && data.discountAmount >= 0)
+        && isOptString(data, 'appliedPromoCode', 50)
+        && isOptNumber(data, 'appliedClientDiscountPercent')
+        && (data.totalAmount is number && data.totalAmount >= 0)
+        && (data.status in ['received', 'in_progress', 'ready', 'delivered', 'cancelled'])
+        && (data.paymentStatus in ['unpaid', 'paid', 'partially_paid'])
+        && isOptString(data, 'paymentMethod', 50)
+        && isOptString(data, 'notes', 500)
+        && (data.isExpress is bool)
+        && isReqString(data, 'createdAt', 50)
+        && isReqString(data, 'readyByTime', 50)
+        && isOptString(data, 'deliveredAt', 50)
+        && (data.whatsappNotificationSent is bool);
+    }
+
+    function isValidPromoCode(data) {
+      return data.keys().hasAll(['id', 'code', 'type', 'value', 'usageCount', 'isActive', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'code', 'type', 'value', 'minOrderAmount', 'maxDiscountAmount',
+          'companyId', 'branchIds', 'usageLimit', 'usageCount', 'isActive',
+          'expiresAt', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isReqString(data, 'code', 50)
+        && (data.type in ['percentage', 'fixed'])
+        && (data.value is number && data.value >= 0)
+        && isOptNumber(data, 'minOrderAmount')
+        && isOptNumber(data, 'maxDiscountAmount')
+        && isOptString(data, 'companyId', 128)
+        && isOptList(data, 'branchIds', 100)
+        && isOptNumber(data, 'usageLimit')
+        && (data.usageCount is number && data.usageCount >= 0)
+        && (data.isActive is bool)
+        && isOptString(data, 'expiresAt', 50)
+        && isReqString(data, 'createdAt', 50);
+    }
+
+    function isValidClientProfile(data) {
+      return data.keys().hasAll(['id', 'name', 'phone', 'discountPercent', 'createdAt'])
+        && data.keys().hasOnly([
+          'id', 'name', 'phone', 'email', 'companyId', 'branchId',
+          'branchIds', 'discountPercent', 'notes', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isReqString(data, 'name', 150)
+        && isReqString(data, 'phone', 50)
+        && isOptString(data, 'email', 150)
+        && isOptString(data, 'companyId', 128)
+        && isOptString(data, 'branchId', 128)
+        && isOptList(data, 'branchIds', 100)
+        && (data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 100)
+        && isOptString(data, 'notes', 500)
+        && isReqString(data, 'createdAt', 50);
+    }
+
+    function isValidInventoryItem(data) {
+      return data.keys().hasAll(['id', 'branchId', 'nameEn', 'nameAr', 'quantity', 'unit', 'reorderThreshold', 'lastUpdated'])
+        && data.keys().hasOnly([
+          'id', 'branchId', 'nameEn', 'nameAr', 'quantity', 'unit', 'reorderThreshold', 'lastUpdated'
+        ])
+        && isValidId(data.id)
+        && isReqString(data, 'branchId', 128)
+        && isReqString(data, 'nameEn', 150)
+        && isReqString(data, 'nameAr', 150)
+        && (data.quantity is number && data.quantity >= 0)
+        && isReqString(data, 'unit', 50)
+        && (data.reorderThreshold is number && data.reorderThreshold >= 0)
+        && isReqString(data, 'lastUpdated', 50);
+    }
+
+    function isValidTaxSettings(data) {
+      return data.keys().hasAll(['isVatEnabled', 'vatPercentage'])
+        && data.keys().hasOnly([
+          'isVatEnabled', 'vatPercentage', 'vatNumber', 'taxInclusive', 'customReceiptNote'
+        ])
+        && (data.isVatEnabled is bool)
+        && (data.vatPercentage is number && data.vatPercentage >= 0 && data.vatPercentage <= 100)
+        && isOptString(data, 'vatNumber', 100)
+        && isOptBool(data, 'taxInclusive')
+        && isOptString(data, 'customReceiptNote', 500);
+    }
+
+    // --- Collection Rules ---
+
+    // Connection test document (authenticated read only)
+    match /_connection_test/{docId} {
+      allow get: if isVerified() && isValidId(docId);
+      allow list, create, update, delete: if false;
+    }
+
+    // System Users (PII protected: owner or self only)
     match /users/{userId} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(userId) && (isOwner() || userId == request.auth.uid);
+      allow list: if isOwner() || (isVerified() && existing().id == request.auth.uid);
+      allow create: if isOwner() && isValidId(userId) && isValidUser(incoming());
+      allow update: if isOwner() && isValidId(userId) && isValidUser(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if isOwner() && isValidId(userId);
     }
 
     // Company Profiles
     match /companies/{companyId} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(companyId) && (isOwner() || (hasUserDoc() && currentUserDoc().companyId == companyId));
+      allow list: if isOwner() || (hasUserDoc() && existing().id == currentUserDoc().companyId);
+      allow create: if isOwner() && isValidId(companyId) && isValidCompany(incoming());
+      allow update: if isOwner() && isValidId(companyId) && isValidCompany(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if isOwner() && isValidId(companyId);
     }
 
     // Branches
     match /branches/{branchId} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(branchId) && (isOwner() || (hasUserDoc() && existing().companyId == currentUserDoc().companyId));
+      allow list: if isOwner() || (hasUserDoc() && existing().companyId == currentUserDoc().companyId);
+      allow create: if isAdmin() && isValidId(branchId) && isValidBranch(incoming());
+      allow update: if isAdmin() && isValidId(branchId) && isValidBranch(incoming());
+      allow delete: if isOwner() && isValidId(branchId);
     }
 
     // Service Catalog Items
     match /serviceItems/{itemId} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(itemId) && (isOwner() || (hasUserDoc() && (!('companyId' in existing()) || existing().companyId == currentUserDoc().companyId)));
+      allow list: if isOwner() || (hasUserDoc() && existing().companyId == currentUserDoc().companyId);
+      allow create: if isAdmin() && isValidId(itemId) && isValidServiceItem(incoming());
+      allow update: if isAdmin() && isValidId(itemId) && isValidServiceItem(incoming());
+      allow delete: if isAdmin() && isValidId(itemId);
     }
 
-    // Orders
+    // Orders (terminal state guarded for non-owners; immutable createdAt)
     match /orders/{orderId} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(orderId) && (isOwner() || (hasUserDoc() && existing().cashierId == request.auth.uid));
+      allow list: if isOwner() || (hasUserDoc() && existing().cashierId == request.auth.uid);
+      allow create: if isStaff() && isValidId(orderId) && isValidOrder(incoming());
+      allow update: if isStaff() && isValidId(orderId) && isValidOrder(incoming())
+        && incoming().createdAt == existing().createdAt
+        && (isOwner() || (existing().status != 'delivered' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'paymentMethod', 'appliedPromoCode', 'discountAmount', 'taxAmount', 'totalAmount', 'deliveredAt', 'whatsappNotificationSent'])));
+      allow delete: if isOwner() && isValidId(orderId);
     }
 
     // Promo Codes
     match /promoCodes/{promoId} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(promoId) && (isOwner() || (hasUserDoc() && existing().companyId == currentUserDoc().companyId));
+      allow list: if isOwner() || (hasUserDoc() && existing().companyId == currentUserDoc().companyId);
+      allow create: if isAdmin() && isValidId(promoId) && isValidPromoCode(incoming());
+      allow update: if isAdmin() && isValidId(promoId) && isValidPromoCode(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(promoId);
     }
 
-    // Client Profiles
+    // Client Profiles (PII protected)
     match /clientProfiles/{clientId} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(clientId) && (isOwner() || (hasUserDoc() && existing().companyId == currentUserDoc().companyId));
+      allow list: if isOwner() || (hasUserDoc() && existing().companyId == currentUserDoc().companyId);
+      allow create: if isStaff() && isValidId(clientId) && isValidClientProfile(incoming());
+      allow update: if isStaff() && isValidId(clientId) && isValidClientProfile(incoming()) && incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(clientId);
     }
 
     // Inventory Items
     match /inventoryItems/{inventoryId} {
-      allow read, write: if true;
-    }
-
-    // Inventory
-    match /inventory/{inventoryId} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(inventoryId) && isStaff();
+      allow list: if isOwner() || (hasUserDoc() && ('branchIds' in currentUserDoc()) && existing().branchId in currentUserDoc().branchIds);
+      allow create: if isAdmin() && isValidId(inventoryId) && isValidInventoryItem(incoming());
+      allow update: if isStaff() && isValidId(inventoryId) && isValidInventoryItem(incoming());
+      allow delete: if isAdmin() && isValidId(inventoryId);
     }
 
     // System Settings (Tax, VAT, App Config)
     match /settings/{settingId} {
-      allow read, write: if true;
-    }
-
-    // Global Catch-all for subcollections or related resources
-    match /{document=**} {
-      allow read, write: if true;
+      allow get: if isVerified() && isValidId(settingId) && isStaff();
+      allow list: if isOwner();
+      allow create: if isOwner() && isValidId(settingId) && isValidTaxSettings(incoming());
+      allow update: if isOwner() && isValidId(settingId) && isValidTaxSettings(incoming());
+      allow delete: if isOwner() && isValidId(settingId);
     }
   }
 }
-

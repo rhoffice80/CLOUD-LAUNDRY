@@ -27,9 +27,18 @@ import {
   initialPromoCodes,
   initialClientProfiles,
 } from '../mockData';
-import { db, testFirebaseConnection } from '../lib/firebase';
-import { collection, onSnapshot, setDoc, doc, deleteDoc } from 'firebase/firestore';
-import { handleFirestoreError, OperationType } from '../lib/firebaseErrors';
+import {
+  checkD1Health,
+  d1Bootstrap,
+  d1DeleteRecord,
+  d1Login,
+  d1Logout,
+  d1PutRecord,
+  d1SaveTaxSettings,
+  d1SeedInitialData,
+  d1SetupOwner,
+  setD1SessionToken,
+} from '../lib/d1Client';
 import {
   SUPPORTED_CURRENCIES,
   DEFAULT_CURRENCY,
@@ -45,7 +54,16 @@ interface AppContextType {
   setLanguage: (lang: Language) => void;
   currentUser: User | null;
   setCurrentUserRole: (role: UserRole) => void;
-  loginWithUsernameAndPassword: (username: string, password?: string) => { success: boolean; error?: string };
+  loginWithUsernameAndPassword: (username: string, password?: string) => Promise<{ success: boolean; error?: string }>;
+  setupInitialOwner: (payload: {
+    username: string;
+    name: string;
+    email?: string;
+    phone?: string;
+    password: string;
+  }) => Promise<{ success: boolean; error?: string }>;
+  d1Active: boolean;
+  d1NeedsSetup: boolean;
   logoutUser: () => void;
   activeCurrency: string;
   activeCurrencySymbol: string;
@@ -217,6 +235,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Current logged in user (defaults to null so starting page is login page)
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [d1Active, setD1Active] = useState<boolean>(false);
+  const [d1NeedsSetup, setD1NeedsSetup] = useState<boolean>(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    checkD1Health().then((health) => {
+      if (cancelled) return;
+      if (health) {
+        setD1Active(true);
+        setD1NeedsSetup(health.needsSetup);
+      } else {
+        setD1Active(false);
+        setD1NeedsSetup(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // 2b. Companies state
   const [companies, setCompanies] = useState<CompanyProfile[]>(() => {
@@ -306,7 +343,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const loginWithUsernameAndPassword = (identifier: string, password?: string) => {
+  const applyBootstrapFromD1 = (data: Awaited<ReturnType<typeof d1Bootstrap>>) => {
+    if (Array.isArray(data.companies)) setCompanies(data.companies);
+    if (Array.isArray(data.branches)) setBranches(data.branches);
+    if (Array.isArray(data.users)) {
+      setUsers(data.users);
+    }
+    if (Array.isArray(data.serviceItems)) setServiceItems(data.serviceItems);
+    if (Array.isArray(data.orders)) setOrders(data.orders);
+    if (Array.isArray(data.inventoryItems)) setInventory(data.inventoryItems);
+    if (Array.isArray(data.promoCodes)) setPromoCodes(data.promoCodes);
+    if (Array.isArray(data.clientProfiles)) setClientProfiles(data.clientProfiles);
+    if (data.taxSettings) {
+      setTaxSettings((prev) => ({ ...prev, ...data.taxSettings }));
+    }
+  };
+
+  const loginWithUsernameAndPassword = async (
+    identifier: string,
+    password?: string
+  ): Promise<{ success: boolean; error?: string }> => {
     const cleanId = (identifier || '').trim().toLowerCase();
     const cleanPass = (password || '').trim();
 
@@ -317,7 +373,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
-    // Match by username (case-insensitive), or email (case-insensitive), or phone, or ID
+    if (!cleanPass) {
+      return {
+        success: false,
+        error: language === 'ar' ? 'الرجاء إدخال كلمة المرور' : 'Please enter password',
+      };
+    }
+
+    // Cloudflare D1 Worker authentication path
+    if (d1Active) {
+      try {
+        const res = await d1Login(cleanId, cleanPass);
+        setD1SessionToken(res.token);
+        const bootstrap = await d1Bootstrap();
+        applyBootstrapFromD1(bootstrap);
+        setCurrentUser(bootstrap.user || res.user);
+        const assigned = getUserAssignedBranches(bootstrap.user || res.user, bootstrap.branches || []);
+        const assignedIds = assigned.map((b) => b.id);
+        if (assignedIds.length > 0) {
+          setActiveBranchIdsState(assignedIds);
+          setActiveBranchIdState(assignedIds[0]);
+          localStorage.setItem(LOCAL_STORAGE_KEY_PREFIX + 'active_branch_ids', JSON.stringify(assignedIds));
+        }
+        return { success: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Login failed';
+        return { success: false, error: msg };
+      }
+    }
+
+    // Local preview fallback (used when no D1 Worker is attached to Vite dev server)
     const matched = users.find((u) => {
       const uName = (u.username || '').trim().toLowerCase();
       const uEmail = (u.email || '').trim().toLowerCase();
@@ -349,13 +434,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
-    if (!cleanPass) {
-      return {
-        success: false,
-        error: language === 'ar' ? 'الرجاء إدخال كلمة المرور' : 'Please enter password',
-      };
-    }
-
     const expectedPassword = (matched.password || 'password123').trim();
     if (cleanPass !== expectedPassword) {
       return {
@@ -375,8 +453,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
+  const setupInitialOwner = async (payload: {
+    username: string;
+    name: string;
+    email?: string;
+    phone?: string;
+    password: string;
+  }): Promise<{ success: boolean; error?: string }> => {
+    try {
+      const res = await d1SetupOwner(payload);
+      setD1SessionToken(res.token);
+      setD1NeedsSetup(false);
+
+      // Seed initial catalog, companies, branches, inventory, promos, and tax settings
+      // into the freshly claimed D1 database so the POS is immediately usable.
+      await d1SeedInitialData({
+        companies: initialCompanies,
+        branches: initialBranches,
+        serviceItems: initialServiceItems,
+        orders: initialOrders,
+        inventoryItems: initialInventory,
+        promoCodes: initialPromoCodes,
+        clientProfiles: initialClientProfiles,
+        taxSettings,
+      });
+
+      const bootstrap = await d1Bootstrap();
+      applyBootstrapFromD1(bootstrap);
+      setCurrentUser(bootstrap.user || res.user);
+      const assigned = getUserAssignedBranches(bootstrap.user || res.user, bootstrap.branches || []);
+      const assignedIds = assigned.map((b) => b.id);
+      if (assignedIds.length > 0) {
+        setActiveBranchIdsState(assignedIds);
+        setActiveBranchIdState(assignedIds[0]);
+        localStorage.setItem(LOCAL_STORAGE_KEY_PREFIX + 'active_branch_ids', JSON.stringify(assignedIds));
+      }
+      return { success: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Initial setup failed';
+      return { success: false, error: msg };
+    }
+  };
+
   const logoutUser = () => {
     setCurrentUser(null);
+    if (d1Active) {
+      d1Logout().catch(() => {});
+    }
   };
 
   const setActiveBranchId = (branchId: string) => {
@@ -552,188 +675,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.setItem(LOCAL_STORAGE_KEY_PREFIX + 'taxSettings', JSON.stringify(taxSettings));
   }, [taxSettings]);
 
-  // Helper to check if initial seed to Firestore was completed
-  const isDataSeeded = () => {
-    return localStorage.getItem(LOCAL_STORAGE_KEY_PREFIX + 'db_seeded_v1') === 'true';
-  };
-
-  const markDataSeeded = () => {
-    localStorage.setItem(LOCAL_STORAGE_KEY_PREFIX + 'db_seeded_v1', 'true');
-  };
-
-  // Firebase Firestore Realtime Subscriptions & Initial Connection Test
-  useEffect(() => {
-    testFirebaseConnection();
-  }, []);
-
-  useEffect(() => {
-    const path = 'orders';
-    const unsub = onSnapshot(
-      collection(db, path),
-      (snapshot) => {
-        const docs = snapshot.docs.map((d) => d.data() as Order);
-        setOrders(docs);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
-    const path = 'serviceItems';
-    const unsub = onSnapshot(
-      collection(db, path),
-      (snapshot) => {
-        if (snapshot.empty && !isDataSeeded()) {
-          initialServiceItems.forEach((item) => {
-            saveServiceItemToFirestore(item);
-          });
-        } else {
-          const docs = snapshot.docs.map((d) => d.data() as ServiceItem);
-          setServiceItems(docs);
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
-    const path = 'companies';
-    const unsub = onSnapshot(
-      collection(db, path),
-      (snapshot) => {
-        if (snapshot.empty && !isDataSeeded()) {
-          initialCompanies.forEach((comp) => {
-            saveCompanyToFirestore(comp);
-          });
-        } else {
-          const docs = snapshot.docs.map((d) => d.data() as CompanyProfile);
-          setCompanies(docs);
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
-    const path = 'users';
-    const unsub = onSnapshot(
-      collection(db, path),
-      (snapshot) => {
-        if (snapshot.empty && !isDataSeeded()) {
-          // If Firestore is empty and not seeded yet, seed it with initial users
-          initialUsers.forEach((u) => {
-            saveUserToFirestore(u);
-          });
-          markDataSeeded();
-        } else {
-          const docs = snapshot.docs.map((d) => d.data() as User);
-          const mappedUsers = docs.map((u) => ({
-            ...u,
-            username: u.username || u.id || (u.name ? u.name.toLowerCase().replace(/\s+/g, '') : 'user'),
-            password: u.password || 'password123',
-          }));
-          setUsers(mappedUsers);
-
-          // Keep current logged-in user in sync with latest permissions from Firestore
-          setCurrentUser((prev) => {
-            if (!prev) return prev;
-            const updated = mappedUsers.find((u) => u.id === prev.id);
-            if (updated) {
-              localStorage.setItem(LOCAL_STORAGE_KEY_PREFIX + 'currentUser', JSON.stringify(updated));
-              return updated;
-            }
-            return prev;
-          });
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
-    const path = 'branches';
-    const unsub = onSnapshot(
-      collection(db, path),
-      (snapshot) => {
-        if (snapshot.empty && !isDataSeeded()) {
-          initialBranches.forEach((b) => {
-            saveBranchToFirestore(b);
-          });
-        } else {
-          const docs = snapshot.docs.map((d) => d.data() as Branch);
-          setBranches(docs);
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
-    const path = 'promoCodes';
-    const unsub = onSnapshot(
-      collection(db, path),
-      (snapshot) => {
-        const docs = snapshot.docs.map((d) => d.data() as PromoCode);
-        setPromoCodes(docs);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
-    const path = 'clientProfiles';
-    const unsub = onSnapshot(
-      collection(db, path),
-      (snapshot) => {
-        const docs = snapshot.docs.map((d) => d.data() as ClientProfile);
-        setClientProfiles(docs);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
-    const path = 'settings/taxSettings';
-    const unsub = onSnapshot(
-      doc(db, 'settings', 'taxSettings'),
-      (snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data() as TaxSettings;
-          setTaxSettings((prev) => ({
-            ...prev,
-            ...data,
-          }));
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, path);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  // Helper to strip undefined values before saving to Firestore
+  // Helper to strip undefined values before saving to Cloudflare D1
   const cleanUndefined = <T,>(obj: T): T => {
     if (obj === null || obj === undefined || typeof obj !== 'object') {
       return obj;
@@ -750,131 +692,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return cleaned as T;
   };
 
-  // Firestore Save Helpers
-  const saveOrderToFirestore = async (order: Order) => {
-    const path = `orders/${order.id}`;
-    try {
-      await setDoc(doc(db, 'orders', order.id), cleanUndefined(order));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
+  const persistD1Put = (
+    collection: Parameters<typeof d1PutRecord>[0],
+    record: { id: string }
+  ) => {
+    if (!d1Active) return;
+    d1PutRecord(collection, cleanUndefined(record)).catch((err) => {
+      console.error(`Cloudflare D1 write failed for ${collection}/${record.id}:`, err);
+    });
   };
 
-  const saveUserToFirestore = async (user: User) => {
-    const path = `users/${user.id}`;
-    try {
-      await setDoc(doc(db, 'users', user.id), cleanUndefined(user));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
+  const persistD1Delete = (
+    collection: Parameters<typeof d1DeleteRecord>[0],
+    id: string
+  ) => {
+    if (!d1Active) return;
+    d1DeleteRecord(collection, id).catch((err) => {
+      console.error(`Cloudflare D1 delete failed for ${collection}/${id}:`, err);
+    });
   };
 
-  const deleteUserFromFirestore = async (userId: string) => {
-    const path = `users/${userId}`;
-    try {
-      await deleteDoc(doc(db, 'users', userId));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
-  };
+  // Cloudflare D1 Save Helpers (no-op when running on static Vite preview without Worker)
+  const saveOrderToFirestore = (order: Order) => persistD1Put('orders', order);
+  const saveUserToFirestore = (user: User) => persistD1Put('users', user);
+  const deleteUserFromFirestore = (userId: string) => persistD1Delete('users', userId);
+  const saveBranchToFirestore = (branch: Branch) => persistD1Put('branches', branch);
+  const deleteBranchFromFirestore = (branchId: string) => persistD1Delete('branches', branchId);
+  const saveCompanyToFirestore = (company: CompanyProfile) => persistD1Put('companies', company);
+  const deleteCompanyFromFirestore = (companyId: string) => persistD1Delete('companies', companyId);
+  const saveServiceItemToFirestore = (item: ServiceItem) => persistD1Put('serviceItems', item);
+  const savePromoCodeToFirestore = (promo: PromoCode) => persistD1Put('promoCodes', promo);
+  const deletePromoCodeFromFirestore = (promoId: string) => persistD1Delete('promoCodes', promoId);
+  const saveClientProfileToFirestore = (client: ClientProfile) => persistD1Put('clientProfiles', client);
+  const deleteClientProfileFromFirestore = (clientId: string) => persistD1Delete('clientProfiles', clientId);
+  const saveInventoryItemToFirestore = (inv: InventoryItem) => persistD1Put('inventoryItems', inv);
 
-  const saveBranchToFirestore = async (branch: Branch) => {
-    const path = `branches/${branch.id}`;
-    try {
-      await setDoc(doc(db, 'branches', branch.id), cleanUndefined(branch));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
-  };
-
-  const deleteBranchFromFirestore = async (branchId: string) => {
-    const path = `branches/${branchId}`;
-    try {
-      await deleteDoc(doc(db, 'branches', branchId));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
-  };
-
-  const saveCompanyToFirestore = async (company: CompanyProfile) => {
-    const path = `companies/${company.id}`;
-    try {
-      await setDoc(doc(db, 'companies', company.id), cleanUndefined(company));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
-  };
-
-  const deleteCompanyFromFirestore = async (companyId: string) => {
-    const path = `companies/${companyId}`;
-    try {
-      await deleteDoc(doc(db, 'companies', companyId));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
-  };
-
-  const saveServiceItemToFirestore = async (item: ServiceItem) => {
-    const path = `serviceItems/${item.id}`;
-    try {
-      await setDoc(doc(db, 'serviceItems', item.id), cleanUndefined(item));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
-  };
-
-  const savePromoCodeToFirestore = async (promo: PromoCode) => {
-    const path = `promoCodes/${promo.id}`;
-    try {
-      await setDoc(doc(db, 'promoCodes', promo.id), cleanUndefined(promo));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
-  };
-
-  const deletePromoCodeFromFirestore = async (promoId: string) => {
-    const path = `promoCodes/${promoId}`;
-    try {
-      await deleteDoc(doc(db, 'promoCodes', promoId));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
-  };
-
-  const saveClientProfileToFirestore = async (client: ClientProfile) => {
-    const path = `clientProfiles/${client.id}`;
-    try {
-      await setDoc(doc(db, 'clientProfiles', client.id), cleanUndefined(client));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
-  };
-
-  const deleteClientProfileFromFirestore = async (clientId: string) => {
-    const path = `clientProfiles/${clientId}`;
-    try {
-      await deleteDoc(doc(db, 'clientProfiles', clientId));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
-  };
-
-  const saveInventoryItemToFirestore = async (inv: InventoryItem) => {
-    const path = `inventoryItems/${inv.id}`;
-    try {
-      await setDoc(doc(db, 'inventoryItems', inv.id), cleanUndefined(inv));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
-  };
-
-  const saveTaxSettingsToFirestore = async (settings: TaxSettings) => {
-    const path = 'settings/taxSettings';
-    try {
-      await setDoc(doc(db, 'settings', 'taxSettings'), cleanUndefined(settings));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
-    }
+  const saveTaxSettingsToFirestore = (settings: TaxSettings) => {
+    if (!d1Active) return;
+    d1SaveTaxSettings(cleanUndefined(settings)).catch((err) => {
+      console.error('Cloudflare D1 write failed for settings/taxSettings:', err);
+    });
   };
 
   const updateTaxSettings = (newSettings: Partial<TaxSettings>) => {
@@ -1554,12 +1411,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteServiceItem = (itemId: string) => {
     setServiceItems((prev) => prev.filter((i) => i.id !== itemId));
-    const path = `serviceItems/${itemId}`;
-    try {
-      deleteDoc(doc(db, 'serviceItems', itemId));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    persistD1Delete('serviceItems', itemId);
   };
 
   const updateInventoryQty = (inventoryId: string, delta: number) => {
@@ -1592,12 +1444,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteInventoryItem = (itemId: string) => {
     setInventory((prev) => prev.filter((inv) => inv.id !== itemId));
-    const path = `inventory/${itemId}`;
-    try {
-      deleteDoc(doc(db, 'inventory', itemId));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, path);
-    }
+    persistD1Delete('inventoryItems', itemId);
   };
 
   // Promo Code Actions
@@ -1886,6 +1733,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         currentUser,
         setCurrentUserRole,
         loginWithUsernameAndPassword,
+        setupInitialOwner,
+        d1Active,
+        d1NeedsSetup,
         logoutUser,
         activeCurrency,
         activeCurrencySymbol,

@@ -18,11 +18,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose }) => {
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
-    const res = loginWithUsernameAndPassword(identifier, password);
+    const res = await loginWithUsernameAndPassword(identifier, password);
     if (!res.success) {
       setErrorMsg(res.error || (language === 'ar' ? 'فشل تسجيل الدخول' : 'Login failed'));
     } else {
